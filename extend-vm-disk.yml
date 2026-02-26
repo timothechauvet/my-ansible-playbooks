@@ -1,0 +1,184 @@
+---
+# Replace all "data" strings with the path of your data disk
+- name: Resize /data partition
+  become: true
+  gather_facts: true
+  hosts: all
+  tasks:
+    - name: "[PRE-CHECK] Check if /data exists"
+      set_fact:
+        data_mount: "{{ ansible_mounts | selectattr('mount', 'equalto', '/data') | list | first | default(none) }}"
+
+    - name: "[PRE-CHECK] Fail if /data isn't found"
+      fail:
+        msg: "/data not found, quitting..."
+      when: not data_mount
+
+    - name: "[PRE-CHECK] Get /data details"
+      ansible.builtin.shell: |
+        df -h /data
+      register: df_before
+      changed_when: false
+
+    - name: "[PRE-CHECK] Show /data details"
+      debug:
+        msg: "/data details:\n{{ df_before.stdout }}"
+
+    - name: "[PRE-CHECK] Ensure /data filesystem is supported"
+      fail:
+        msg: "/data fstype is '{{ data_mount.fstype }}'. Only ext2/3/4 and xfs are supported, quitting..."
+      when: 
+        data_mount.fstype is not defined or
+        data_mount.fstype not in ['ext2', 'ext3', 'ext4', 'xfs']
+
+    - name: "[COMMON] Get disk topology and partition info"
+      ansible.builtin.shell: |
+        DEVICE="{{ data_mount.device }}"
+
+        # Check if it's a Logical Volume (LVM)
+        if [[ "$DEVICE" == /dev/mapper/* ]] || [[ "$DEVICE" == /dev/*vg/* ]]; then
+          echo "LVM"
+          exit 0
+        fi
+
+        # Identify parent (PKNAME)
+        PARENT=$(lsblk -no PKNAME "$DEVICE" | head -n 1)
+        # If no parent, then it's a raw disk
+        if [ -z "$PARENT" ]; then
+          echo "RAW_DISK"
+          exit 0
+        fi
+
+        # Get partition number
+        DEVICE_BASENAME=$(basename "$DEVICE")
+        if [ -f "/sys/class/block/$DEVICE_BASENAME/partition" ]; then
+          PART_NUM=$(cat "/sys/class/block/$DEVICE_BASENAME/partition")
+          echo "/dev/$PARENT $PART_NUM"
+        else
+          echo "UNKNOWN"
+        fi
+      args:
+        executable: /bin/bash
+      register: partition_info
+      changed_when: false
+    
+    - name: "[UNKNOWN] Fail on unknown topology"
+      fail:
+        msg: "The filesystem isn't known, quitting..."
+      when: (partition_info.stdout | trim) == "UNKNOWN"
+
+    - name: "[STANDARD] Execute parent block rescan to get new size"
+      ansible.builtin.shell: |
+        PARENT_DEVICE=$(echo "{{ partition_info.stdout | trim }}" | awk '{print $1}')
+        PARENT_BASENAME=$(basename "$PARENT_DEVICE")
+        if [ -f "/sys/class/block/$PARENT_BASENAME/device/rescan" ]; then
+          echo 1 > "/sys/class/block/$PARENT_BASENAME/device/rescan"
+        else
+          NVME_CTRL=$(ls /sys/class/nvme/ 2>/dev/null | while read ctrl; do
+            if ls /sys/class/nvme/$ctrl/ | grep -q "$PARENT_BASENAME" 2>/dev/null; then
+              echo "/sys/class/nvme/$ctrl/rescan_controller"
+              break
+            fi
+          done)
+          if [ -n "$NVME_CTRL" ] && [ -f "$NVME_CTRL" ]; then
+            echo 1 > "$NVME_CTRL"
+          else
+            for f in /sys/class/nvme/*/rescan_controller; do
+              [ -f "$f" ] && echo 1 > "$f"
+            done
+          fi
+        fi
+      when: (partition_info.stdout | trim) not in ["LVM", "RAW_DISK", "UNKNOWN"]
+      changed_when: false
+      ignore_errors: true
+
+    - name: "[STANDARD] Execute growpart for standard partitions"
+      ansible.builtin.shell: |
+        DEV=$(echo "{{ partition_info.stdout }}" | awk '{print $1}')
+        PART=$(echo "{{ partition_info.stdout }}" | awk '{print $2}')
+        growpart "$DEV" "$PART"
+      register: growpart_output
+      failed_when: growpart_output.rc == 2
+      changed_when: growpart_output.rc == 0
+      when: (partition_info.stdout | trim) not in ["LVM", "RAW_DISK", "UNKNOWN"]
+
+    - name: "[LVM] Rescan disk before PV resize"
+      ansible.builtin.shell: |
+        VG_NAME=$(lvs --noheadings -o vg_name "{{ data_mount.device }}" | tr -d ' ')
+        PV_NAME=$(pvs --noheadings -o pv_name -S vg_name="$VG_NAME" | tr -d ' ' | head -n 1)
+        PARENT=$(lsblk -no PKNAME "$PV_NAME" 2>/dev/null | head -n 1)
+
+        if [ -n "$PARENT" ]; then
+          if [ -f "/sys/class/block/$PARENT/device/rescan" ]; then
+            echo 1 > "/sys/class/block/$PARENT/device/rescan"
+          else
+            for f in /sys/class/nvme/*/rescan_controller; do
+              [ -f "$f" ] && echo 1 > "$f"
+            done
+          fi
+        fi
+        sleep 1
+      when: (partition_info.stdout | trim) == "LVM"
+      changed_when: false
+      ignore_errors: true
+
+    - name: "[LVM] Resize volume (PV)"
+      ansible.builtin.shell: |
+        VG_NAME=$(lvs --noheadings -o vg_name "{{ data_mount.device }}" | tr -d ' ')
+        PV_NAME=$(pvs --noheadings -o pv_name -S vg_name="$VG_NAME" | tr -d ' ' | head -n 1)
+
+        PARENT=$(lsblk -no PKNAME "$PV_NAME" | head -n 1)
+        if [ ! -z "$PARENT" ]; then
+          PART_NUM=$(cat "/sys/class/block/$(basename $PV_NAME)/partition" 2>/dev/null || echo "")
+          if [ ! -z "$PART_NUM" ]; then
+            growpart "/dev/$PARENT" "$PART_NUM" || true
+          fi
+        fi
+        pvresize "$PV_NAME"
+      register: pvresize_result
+      failed_when: pvresize_result.rc != 0
+      changed_when: "' resized' in (pvresize_result.stdout + pvresize_result.stderr)"
+      when: (partition_info.stdout | trim) == "LVM"
+
+    - name: "[PARTITION] Reload partition table"
+      ansible.builtin.shell: |
+        PARENT_DEV=$(echo "{{ partition_info.stdout | trim }}" | awk '{print $1}')
+        partprobe "$PARENT_DEV"
+        udevadm settle
+      when: (partition_info.stdout | trim) not in ["LVM", "RAW_DISK", "UNKNOWN"]
+      ignore_errors: true
+
+    - name: "[LVM] Execute lvextend"
+      ansible.builtin.shell: |
+        lvextend -l +100%FREE -r {{ data_mount.device }}
+      register: lvextend_result
+      changed_when: "'changed from' in (lvextend_result.stdout + lvextend_result.stderr)"
+      when: (partition_info.stdout | trim) == "LVM"
+
+    - name: "[RAW/PARTITION] Resize ext2/3/4 filesystem"
+      ansible.builtin.shell: |
+        resize2fs {{ data_mount.device }}
+      register: resize_ext
+      changed_when: "'Nothing to do' not in (resize_ext.stdout + resize_ext.stderr) "
+      when: 
+        - (partition_info.stdout | trim) != "LVM"
+        - data_mount.fstype in ['ext2', 'ext3', 'ext4']
+
+    - name: "[RAW/PARTITION] Resize xfs filesystem"
+      ansible.builtin.shell: |
+        xfs_growfs {{ data_mount.mount }}
+      register: resize_xfs
+      changed_when: "'data blocks changed' in resize_xfs.stdout"
+      when: 
+        - (partition_info.stdout | trim) != "LVM"
+        - data_mount.fstype == 'xfs'
+
+    - name: "[POST-CHECK] Get /data details"
+      ansible.builtin.shell: |
+        df -h /data
+      register: df_after
+      changed_when: false
+
+    - name: "[POST-CHECK] Show /data details"
+      debug:
+        msg: "/data size after: {{ df_after.stdout }}"
